@@ -180,8 +180,6 @@ async fn run_connection(
 mod tests {
     use super::*;
     use std::net::TcpListener;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn offline() -> Network {
         Network { ip: None, wakes: 0 }
@@ -242,25 +240,25 @@ mod tests {
 
     #[tokio::test]
     async fn a_network_change_cuts_the_backoff_short() {
-        let (listener, port) = silent_server();
-        drop(listener);
         let (sender, network) = watch::channel(offline());
-        let attempts = Arc::new(AtomicUsize::new(0));
-        let counter = Arc::clone(&attempts);
+        let (attempted, mut attempts) = mpsc::unbounded_channel();
         let task = tokio::spawn(async move {
+            // An invalid address fails at once. A refused port takes about 2s on Windows.
             let build = move |_| {
-                counter.fetch_add(1, Ordering::SeqCst);
-                client_for(port)
+                let _ = attempted.send(());
+                ClientBuilder::new("not a url")
             };
             keep_connected(network, build, async |_: &Client| {}).await;
         });
-        // Attempts at about 0s, 1s, 3s and 8s; the next would be at 18s.
-        tokio::time::sleep(Duration::from_millis(8_500)).await;
-        let before = attempts.load(Ordering::SeqCst);
+        for _ in 0..4 {
+            attempts.recv().await.unwrap();
+        }
+        // The fourth failure starts a 10s wait.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(attempts.try_recv().is_err());
         sender.send_modify(|n| n.wakes += 1);
-        tokio::time::sleep(Duration::from_millis(1_500)).await;
-        assert_eq!(before, 4);
-        assert_eq!(attempts.load(Ordering::SeqCst), 5);
+        let next = tokio::time::timeout(Duration::from_secs(5), attempts.recv()).await;
+        assert_eq!(next, Ok(Some(())));
         task.abort();
     }
 }
