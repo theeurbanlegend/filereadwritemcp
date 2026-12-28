@@ -1,4 +1,5 @@
 use crate::common::{
+    connection::{Lost, keep_connected, watch_network},
     constants::AGENT_VERSION,
     file_tools_core::FileToolsCore,
     file_tools_use::{dispatch, get_tools},
@@ -17,6 +18,10 @@ use rust_socketio::{
 };
 use serde_json::{Value, json};
 use std::io::IsTerminal;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::{env, fs, path::Path};
 mod common;
 
@@ -259,205 +264,197 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         profile: profile.clone(),
     });
 
-    let core = std::sync::Arc::new(core);
+    let core = Arc::new(core);
+    let updating = Arc::new(AtomicBool::new(false));
+    // Handlers run on the connection's own runtime, which goes away with the connection.
+    // Work that should outlive it is spawned here instead.
+    let main_runtime = tokio::runtime::Handle::current();
 
     log::info!("Connecting to router at {}", router_url);
-    let update_router = router_url.clone();
-    let update_token = token.clone();
+    let build = move |lost: Lost| {
+        let core = Arc::clone(&core);
+        let updating = Arc::clone(&updating);
+        let main_runtime = main_runtime.clone();
+        let update_runtime = main_runtime.clone();
+        let update_router = router_url.clone();
+        let update_token = token.clone();
+        let (on_open, on_close, on_error) = (lost.clone(), lost.clone(), lost);
 
-    let client = ClientBuilder::new(router_url)
-        .namespace("/agent")
-        .auth(json!({"token": token}))
-        .reconnect_on_disconnect(true)
-        .transport_type(rust_socketio::TransportType::Websocket)
-        .on("open", |_, socket: Client| {
-            async move {
-                let tools = get_tools();
-                socket
-                    .emit(
-                        "hello",
-                        json!({ "agentVersion": AGENT_VERSION, "tools": tools, "target": updater::TARGET }),
-                    )
-                    .await
-                    .expect("Failed to emit hello");
-                log::info!("Connected to router; advertised {} tool(s).", tools.len());
-                launcher::emit(Event::Connected);
-            }
-            .boxed()
-        })
-        .on("call", {
-            move |payload: Payload, socket: Client| {
-                let core = core.clone();
-                tokio::spawn(async move {
-                    match payload {
-                        Payload::Text(msgs) => {
-                            if let Some(msg) = msgs.first().cloned() {
-                                let requested = msg.get("tool").cloned().unwrap_or_default();
-                                let tool_name: Option<ToolTypeEnum> =
-                                    serde_json::from_value(requested.clone()).ok();
-                                let args = msg.get("args").cloned().unwrap_or(json!({}));
-                                let id = msg.get("id").cloned();
-                                let result = match tool_name {
-                                    Some(tool_name) => tokio::task::spawn_blocking(move || {
-                                        dispatch(&core, tool_name, args)
-                                    })
-                                    .await
-                                    .unwrap_or_else(|e| {
-                                        Err(format!("dispatch worker panicked: {e}"))
-                                    }),
-                                    None => Err(format!(
-                                        "Unknown tool {requested}. This agent (v{AGENT_VERSION}) may need an update."
-                                    )),
-                                };
-                                match result {
-                                    Ok(val) => {
-                                        if let Some(id_val) = id
-                                            && let Err(err) = socket
-                                                .emit("result", json!({"id": id_val, "ok": true, "result": val}))
-                                                .await
-                                            {
-                                                log::warn!("Failed to emit result: {err:?}");
-                                            }
-                                    }
-                                    Err(e) => {
-                                        if let Some(id_val) = id
-                                            && let Err(err) = socket
-                                                .emit("error", json!({"id": id_val, "ok": false, "error": e}))
-                                                .await
-                                            {
-                                                log::warn!("Failed to emit error: {err:?}");
-                                            }
-                                    }
-                                };
+        ClientBuilder::new(router_url.clone())
+            .namespace("/agent")
+            .auth(json!({ "token": token }))
+            .transport_type(rust_socketio::TransportType::Websocket)
+            .on("open", move |_, socket: Client| {
+                let lost = on_open.clone();
+                async move {
+                    let tools = get_tools();
+                    if let Err(e) = socket
+                        .emit(
+                            "hello",
+                            json!({ "agentVersion": AGENT_VERSION, "tools": tools, "target": updater::TARGET }),
+                        )
+                        .await
+                    {
+                        lost.report(format!("could not say hello: {e}"));
+                        return;
+                    }
+                    log::info!("Connected to router; advertised {} tool(s).", tools.len());
+                    launcher::emit(Event::Connected);
+                }
+                .boxed()
+            })
+            .on("call", {
+                move |payload: Payload, socket: Client| {
+                    let core = core.clone();
+                    let blocking = main_runtime.clone();
+                    main_runtime.spawn(async move {
+                        match payload {
+                            Payload::Text(msgs) => {
+                                if let Some(msg) = msgs.first().cloned() {
+                                    let requested = msg.get("tool").cloned().unwrap_or_default();
+                                    let tool_name: Option<ToolTypeEnum> =
+                                        serde_json::from_value(requested.clone()).ok();
+                                    let args = msg.get("args").cloned().unwrap_or(json!({}));
+                                    let id = msg.get("id").cloned();
+                                    let result = match tool_name {
+                                        Some(tool_name) => blocking.spawn_blocking(move || {
+                                            dispatch(&core, tool_name, args)
+                                        })
+                                        .await
+                                        .unwrap_or_else(|e| {
+                                            Err(format!("dispatch worker panicked: {e}"))
+                                        }),
+                                        None => Err(format!(
+                                            "Unknown tool {requested}. This agent (v{AGENT_VERSION}) may need an update."
+                                        )),
+                                    };
+                                    match result {
+                                        Ok(val) => {
+                                            if let Some(id_val) = id
+                                                && let Err(err) = socket
+                                                    .emit("result", json!({"id": id_val, "ok": true, "result": val}))
+                                                    .await
+                                                {
+                                                    log::warn!("Failed to emit result: {err:?}");
+                                                }
+                                        }
+                                        Err(e) => {
+                                            if let Some(id_val) = id
+                                                && let Err(err) = socket
+                                                    .emit("error", json!({"id": id_val, "ok": false, "error": e}))
+                                                    .await
+                                                {
+                                                    log::warn!("Failed to emit error: {err:?}");
+                                                }
+                                        }
+                                    };
 
+                                }
                             }
+                            Payload::Binary(_) => {
+                                log::warn!("Received unexpected binary payload");
+                            }
+                            _ => {}
                         }
-                        Payload::Binary(_) => {
-                            log::warn!("Received unexpected binary payload");
-                        }
-                        _ => {}
+                    });
+                    async {}.boxed()
+                }
+            })
+            .on("update-available", move |payload: Payload, _socket: Client| {
+                let update_router = update_router.clone();
+                let update_token = update_token.clone();
+                let update_runtime = update_runtime.clone();
+                let updating = Arc::clone(&updating);
+                async move {
+                    let msg = match payload {
+                        Payload::Text(msgs) => msgs.into_iter().next(),
+                        _ => None,
+                    };
+                    let Some(msg) = msg else { return };
+                    let version = msg
+                        .get("version")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("?")
+                        .to_string();
+                    let sha256 = msg
+                        .get("sha256")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+
+                    if !auto_update {
+                        log::info!(
+                            "Update v{version} available — auto-update disabled; not applying"
+                        );
+                        return;
                     }
-                });
+                    if sha256.is_empty() {
+                        log::warn!("update-available for v{version} missing sha256; ignoring");
+                        return;
+                    }
+
+                    if updating.swap(true, Ordering::SeqCst) {
+                        return;
+                    }
+                    log::info!("Update v{version} available — downloading and applying");
+                    // On the main runtime and not awaited here, so a slow download neither blocks
+                    // the socket's pings nor dies with the connection.
+                    let blocking = update_runtime.clone();
+                    update_runtime.spawn(async move {
+                        let res = blocking.spawn_blocking(move || {
+                            let exe = updater::install_update(&update_router, &update_token, &sha256)?;
+                            if launcher::is_active() {
+                                log::info!("Binary replaced; exiting so the launcher restarts v{version}");
+                                launcher::emit(Event::Update {
+                                    from: AGENT_VERSION.to_string(),
+                                    to: version,
+                                });
+                                std::process::exit(launcher::UPDATED_EXIT_CODE);
+                            }
+                            updater::restart(&exe)
+                        })
+                        .await;
+                        match res {
+                            Ok(Ok(())) => {}
+                            Ok(Err(e)) => log::error!("Update failed: {e}"),
+                            Err(e) => log::error!("Update task join error: {e}"),
+                        }
+                        updating.store(false, Ordering::SeqCst);
+                    });
+                }
+                .boxed()
+            })
+            .on("close", move |payload, _| {
+                on_close.report(payload_reason(&payload, "router closed the connection"));
                 async {}.boxed()
-            }
-        })
-        .on("update-available", move |payload: Payload, _socket: Client| {
-            let update_router = update_router.clone();
-            let update_token = update_token.clone();
-            async move {
-                let msg = match payload {
-                    Payload::Text(msgs) => msgs.into_iter().next(),
-                    _ => None,
-                };
-                let Some(msg) = msg else { return };
-                let version = msg
-                    .get("version")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("?")
-                    .to_string();
-                let sha256 = msg
-                    .get("sha256")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
+            })
+            .on("error", move |payload, _| {
+                on_error.report(payload_reason(&payload, "connection error"));
+                async {}.boxed()
+            })
+    };
 
-                if !auto_update {
-                    log::info!(
-                        "Update v{version} available — auto-update disabled; not applying"
-                    );
-                    return;
-                }
-                if sha256.is_empty() {
-                    log::warn!("update-available for v{version} missing sha256; ignoring");
-                    return;
-                }
+    // Safety-net check (primary trigger is the router pushing `update-available`
+    // on connect / on new release). Gated by autoUpdate.
+    let check_update = async |client: &Client| {
+        if !auto_update {
+            return;
+        }
+        if let Err(e) = client
+            .emit(
+                "check-update",
+                json!({ "agentVersion": AGENT_VERSION, "target": updater::TARGET }),
+            )
+            .await
+        {
+            log::warn!("Failed to emit check-update: {e:?}");
+        }
+    };
 
-                log::info!("Update v{version} available — downloading and applying");
-                let res = tokio::task::spawn_blocking(move || {
-                    let exe = updater::install_update(&update_router, &update_token, &sha256)?;
-                    if launcher::is_active() {
-                        log::info!("Binary replaced; exiting so the launcher restarts v{version}");
-                        launcher::emit(Event::Update {
-                            from: AGENT_VERSION.to_string(),
-                            to: version,
-                        });
-                        std::process::exit(launcher::UPDATED_EXIT_CODE);
-                    }
-                    updater::restart(&exe)
-                })
-                .await;
-                match res {
-                    Ok(Ok(())) => {}
-                    Ok(Err(e)) => log::error!("Update failed: {e}"),
-                    Err(e) => log::error!("Update task join error: {e}"),
-                }
-            }
-            .boxed()
-        })
-        .on("close", |payload, _| {
-            async move {
-                launcher::emit(Event::Disconnected {
-                    reason: payload_reason(&payload, "router closed the connection"),
-                });
-                match payload {
-                    Payload::Text(reason) => {
-                        log::info!("Disconnected from router with reason: {:?}", reason);
-                    }
-                    _ => {
-                        log::info!("Disconnected from router");
-                    }
-                }
-            }
-            .boxed()
-        })
-        .on("error", |payload, _| {
-            async move {
-                launcher::emit(Event::Disconnected {
-                    reason: payload_reason(&payload, "connection error"),
-                });
-                match payload {
-                    Payload::Text(reason) => {
-                        log::error!("Connection error: {:?}", reason);
-                    }
-                    _ => {
-                        log::error!("Connection error");
-                    }
-                }
-            }
-            .boxed()
-        })
-        .connect()
-        .await
-        .expect("Connection failed");
-
-    log::info!("FileMCPAgent ready, Version {}", AGENT_VERSION);
-
-    // Periodic safety-net check (primary trigger is the router pushing
-    // `update-available` on connect / on new release). Gated by autoUpdate.
-    if auto_update {
-        let update_client = client.clone();
-        tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(300));
-            ticker.tick().await; // consume the immediate first tick; `hello` already triggered a compare
-            loop {
-                ticker.tick().await;
-                if let Err(e) = update_client
-                    .emit(
-                        "check-update",
-                        json!({ "agentVersion": AGENT_VERSION, "target": updater::TARGET }),
-                    )
-                    .await
-                {
-                    log::warn!("Failed to emit check-update: {e:?}");
-                }
-            }
-        });
+    tokio::select! {
+        () = keep_connected(watch_network(), build, check_update) => {}
+        () = shutdown_signal() => {}
     }
-
-    // Keep the client handle alive for the lifetime of the process.
-    let _keep_alive = client;
-
-    shutdown_signal().await;
 
     log::info!("Shutting down");
     launcher::emit(Event::Stopping);
