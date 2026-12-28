@@ -1,3 +1,4 @@
+pub mod connection;
 pub mod constants;
 pub mod file_tools_core;
 pub mod file_tools_use;
